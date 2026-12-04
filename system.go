@@ -43,6 +43,7 @@ var (
 )
 
 func (c *Client) urlPrefix() string {
+	defer c.versionState.rLock()()
 	return RESTPrefix + c.version + "/"
 }
 

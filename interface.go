@@ -16,6 +16,7 @@ package pmax
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/dell/gopowermax/v2/api"
@@ -25,6 +26,10 @@ import (
 // Debug is a boolean, when enabled, that enables logging of send payloads, and other debug information. Default to false.
 // It is set true by unit testing.
 var Debug = false
+
+// ErrUnknownAPIVersion is returned when the Unisphere API version cannot be determined
+// from the version endpoint (e.g., empty or non-numeric api_version field).
+var ErrUnknownAPIVersion = errors.New("Unable to determine Unisphere version") //nolint:staticcheck,revive // user-facing message, capitalised per spec
 
 // ConfigConnect is an argument structure that can be passed to Authenticate.
 // It contains the Endpoint, API Version (which should not be used), Username, and Password.
@@ -50,9 +55,18 @@ type NVMeTCPTarget struct {
 }
 
 const (
-	// DefaultAPIVersion is the default API version you will get if not specified to NewClientWithArgs.
-	// The other supported versions are listed here.
+	// DefaultAPIVersion is the initial client version, used only for the requests a
+	// client makes before Authenticate() has succeeded. It is not the minimum
+	// supported API version, and it is not a fallback: when no explicit version is
+	// configured and detection fails, Authenticate() returns ErrUnknownAPIVersion
+	// rather than falling back to this value. After a successful Authenticate() the
+	// client uses the detected API version.
 	DefaultAPIVersion = "100"
+	// MinSupportedAPIVersion is the minimum supported API version (Unisphere 10.3).
+	// This is a platform support floor and is not user-configurable. It is never used
+	// as a fallback target in gopowermax; enforcement against this floor is done by
+	// the Authorization layer.
+	MinSupportedAPIVersion = 101
 	// APIVersion91 is the API version corresponding to 91
 	APIVersion91 = "91"
 
@@ -61,6 +75,17 @@ const (
 	// PortStatusOff indicates the port is offline
 	PortStatusOff = "OFF"
 )
+
+// VersionInfoProvider provides access to the detected Unisphere version details.
+// This is a separate interface from Pmax to avoid breaking existing mocks.
+// Consumers can obtain it via type assertion: client.(pmax.VersionInfoProvider).
+type VersionInfoProvider interface {
+	// DetectedVersionDetails returns the version details from the most recent
+	// successful Authenticate() call. Returns (zero, false) if Authenticate()
+	// has not yet succeeded. The returned VersionDetails is a copy and is safe
+	// to use concurrently.
+	DetectedVersionDetails() (types.VersionDetails, bool)
+}
 
 // Pmax interface has all the externally available functions provided by the pmax client library for the Powermax accessed through Unisphere.
 type Pmax interface {
