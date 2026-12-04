@@ -117,7 +117,7 @@ type Suspend struct {
 	Bypass     bool `json:"bypass"`
 	Immediate  bool `json:"immediate"`
 	ConsExempt bool `json:"consExempt"`
-	MetroBias  bool `json:"metroBias"`
+	MetroBias  bool `json:"metroBias,omitempty"`
 }
 
 // Resume action
@@ -195,7 +195,7 @@ type CreateSGSRDF struct {
 	RemoteSymmID           string `json:"remoteSymmId"`
 	ReplicationMode        string `json:"replicationMode"`
 	RdfgNumber             int    `json:"rdfgNumber"`
-	ForceNewRdfGroup       string `json:"forceNewRdfGroup"`
+	ForceNewRdfGroup       string `json:"forceNewRdfGroup,omitempty"`
 	Establish              bool   `json:"establish"`
 	MetroBias              bool   `json:"metroBias"`
 	RemoteStorageGroupName string `json:"remoteStorageGroupName"`

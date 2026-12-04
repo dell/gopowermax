@@ -37,6 +37,7 @@ const (
 )
 
 func (c *Client) privURLPrefix() string {
+	defer c.versionState.rLock()()
 	return RESTPrefix + PrivateX + c.version + "/"
 }
 

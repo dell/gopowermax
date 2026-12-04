@@ -17,8 +17,10 @@ limitations under the License.
 package v100
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -410,5 +412,23 @@ func TestIsServerError_Package(t *testing.T) {
 	}
 	if IsServerError(nil) {
 		t.Error("expected false for nil error")
+	}
+}
+
+func TestSuspendMetroBiasOmittedWhenUnset(t *testing.T) {
+	payload, err := json.Marshal(&Suspend{Force: true, ConsExempt: true})
+	if err != nil {
+		t.Fatalf("unexpected marshal error: %v", err)
+	}
+	if strings.Contains(string(payload), "metroBias") {
+		t.Errorf("metroBias must be omitted from the suspend payload when unset, got: %s", payload)
+	}
+
+	payload, err = json.Marshal(&Suspend{MetroBias: true})
+	if err != nil {
+		t.Fatalf("unexpected marshal error: %v", err)
+	}
+	if !strings.Contains(string(payload), `"metroBias":true`) {
+		t.Errorf("metroBias must be sent when explicitly set, got: %s", payload)
 	}
 }

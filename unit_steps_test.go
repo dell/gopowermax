@@ -17,6 +17,7 @@ package pmax
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"testing"
+	"time"
 
 	"github.com/dell/gopowermax/v2/mock"
 	types "github.com/dell/gopowermax/v2/types/v100"
@@ -181,6 +184,10 @@ func (c *unitContext) reset() {
 	c.maskingView = nil
 	c.storagePool = nil
 	MAXJobRetryCount = 5
+	MAXVolumeLookupRetryCount = 1
+	VolumeLookupInitialRetryDelay = 0
+	VolumeLookupMaxRetryDelay = 5 * time.Second
+	VolumeLookupTotalTimeout = 10 * time.Second
 	c.volIDList = make([]string, 0)
 	c.hostID = ""
 	c.hostGroupID = ""
@@ -3300,4 +3307,37 @@ func UnitTestContext(s *godog.ScenarioContext) {
 
 	s.Step(`^I get a valid PortGroupListByID if no error$`, c.iGetAValidPortGroupListByIDIfNoError)
 	s.Step(`^I get a valid PortList$`, c.iGetAValidPortList)
+}
+
+// TestCreateSGReplicaPayloadOmitsUnsetForceNewRdfGroup verifies that
+// GetCreateSGReplicaPayload never serializes forceNewRdfGroup when the field
+// has not been explicitly set. Unisphere API 105 rejects the empty value with
+// "Unrecognised parameter provided: [forceNewRdfGroup]", so the field must be
+// absent from the JSON body whenever it is not needed.
+func TestCreateSGReplicaPayloadOmitsUnsetForceNewRdfGroup(t *testing.T) {
+	client := &Client{}
+	for _, mode := range []string{ASYNC, SYNC, METRO} {
+		payload := client.GetCreateSGReplicaPayload(
+			"000120002375",
+			mode,
+			5,
+			"remote-sg",
+			"Optimized",
+			true,
+			false,
+		)
+
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("mode %s: marshal CreateSGSRDF payload: %v", mode, err)
+		}
+
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatalf("mode %s: decode CreateSGSRDF payload: %v", mode, err)
+		}
+		if _, found := fields["forceNewRdfGroup"]; found {
+			t.Fatalf("mode %s: unset forceNewRdfGroup must not be serialized: %s", mode, encoded)
+		}
+	}
 }

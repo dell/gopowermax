@@ -15,8 +15,10 @@
 package pmax
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -77,6 +79,21 @@ const (
 	SelectPortIdentifier       = "port_identifier,"
 	SelectDirector             = "director"
 	SelectProtocol             = "protocol"
+)
+
+// Retry configuration variables for volume lookup. Defined as variables so unit tests can override them.
+var (
+	// MAXVolumeLookupRetryCount is the maximum retry attempts for volume lookup after creation.
+	MAXVolumeLookupRetryCount = 15
+	// VolumeLookupInitialRetryDelay is the starting exponential backoff delay between retries.
+	VolumeLookupInitialRetryDelay = 100 * time.Millisecond
+	// VolumeLookupMaxRetryDelay is the maximum per-retry backoff delay.
+	VolumeLookupMaxRetryDelay = 5 * time.Second
+	// VolumeLookupTotalTimeout caps the entire retry loop. Derived as 2×retries×maxDelay so each
+	// call gets one maxDelay worth of API-response budget before the aggregate window closes.
+	// Without this, each call inside the loop receives a fresh X_CSI_UNISPHERE_TIMEOUT (5m default),
+	// allowing the loop to block for O(retries × 5m) = 75m on a hanging array.
+	VolumeLookupTotalTimeout = 2 * time.Duration(MAXVolumeLookupRetryCount) * VolumeLookupMaxRetryDelay
 )
 
 // TimeSpent - Calculates and logs time spent for a caller function
@@ -872,16 +889,51 @@ func (c *Client) GetVolumeByIdentifier(ctx context.Context, symID, storageGroupI
 			return nil, fmt.Errorf("couldn't parse volume size to uniquely identify the volume")
 		}
 	}
-	volIDList, err := c.GetVolumeIDList(ctx, symID, volumeName, false)
-	if err != nil {
-		return nil, fmt.Errorf("couldn't get Volume ID List: %s", err.Error())
-	}
-	if len(volIDList) > 1 {
-		csmlog.Warn("Found multiple volumes matching the identifier " + volumeName)
-	}
-	for _, volumeID := range volIDList {
-		vol, err := c.GetVolumeByID(ctx, symID, volumeID)
-		if err == nil {
+
+	// retryCtx inherits cancellation from ctx; VolumeLookupTotalTimeout is the added aggregate cap.
+	retryCtx, cancel := context.WithTimeout(ctx, VolumeLookupTotalTimeout)
+	defer cancel()
+
+	var lastErr error
+	for retryCount := 0; retryCount < MAXVolumeLookupRetryCount; retryCount++ {
+		// Fast-exit on caller cancellation or total-timeout expiry before issuing another API call.
+		if retryCtx.Err() != nil {
+			return nil, retryCtx.Err()
+		}
+
+		volIDList, err := c.GetVolumeIDList(retryCtx, symID, volumeName, false)
+		if err != nil {
+			lastErr = fmt.Errorf("couldn't get Volume ID List: %w", err)
+			if retryCount < MAXVolumeLookupRetryCount-1 {
+				delay := calculateRetryDelay(retryCount)
+				csmlog.Debugf("GetVolumeByIdentifier retry %d/%d: failed to get volume ID list, retrying after %v: %v",
+					retryCount+1, MAXVolumeLookupRetryCount, delay, lastErr)
+				select {
+				case <-retryCtx.Done():
+					return nil, retryCtx.Err()
+				case <-time.After(delay):
+				}
+				continue
+			}
+			csmlog.Error(lastErr.Error())
+			return nil, lastErr
+		}
+
+		if len(volIDList) > 1 {
+			csmlog.Warn("Found multiple volumes matching the identifier " + volumeName)
+		}
+
+		// allGetByIDFailed lets us surface the real GetVolumeByID error rather than a generic "not found".
+		allGetByIDFailed := len(volIDList) > 0
+		var lastGetByIDErr error
+		for _, volumeID := range volIDList {
+			vol, err := c.GetVolumeByID(retryCtx, symID, volumeID)
+			if err != nil {
+				csmlog.Debugf("GetVolumeByID for volume %s failed: %v", volumeID, err)
+				lastGetByIDErr = err
+				continue
+			}
+			allGetByIDFailed = false
 			for _, sgID := range vol.StorageGroupIDList {
 				if sgID == storageGroupID {
 					if (capUnit == "CYL" && vol.CapacityCYL == volSizeInCyl) || (capUnit == "GB" && vol.CapacityGB == volSizeInBytes) || (capUnit == "MB" && vol.FloatCapacityMB == volSizeInBytes+1) || (capUnit == "TB" && vol.CapacityGB == volSizeInBytes*1024) {
@@ -891,10 +943,37 @@ func (c *Client) GetVolumeByIdentifier(ctx context.Context, symID, storageGroupI
 				}
 			}
 		}
+
+		// Surface the GetVolumeByID error when it is the root cause, not a propagation delay.
+		if allGetByIDFailed && lastGetByIDErr != nil {
+			lastErr = fmt.Errorf("GetVolumeByID failed for candidates (name: %s, SG: %s): %w",
+				volumeName, storageGroupID, lastGetByIDErr)
+		} else {
+			lastErr = fmt.Errorf("failed to find newly created volume with name: %s in SG: %s", volumeName, storageGroupID)
+		}
+		if retryCount < MAXVolumeLookupRetryCount-1 {
+			delay := calculateRetryDelay(retryCount)
+			csmlog.Debugf("GetVolumeByIdentifier retry %d/%d: %v, retrying after %v",
+				retryCount+1, MAXVolumeLookupRetryCount, lastErr, delay)
+			select {
+			case <-retryCtx.Done():
+				return nil, retryCtx.Err()
+			case <-time.After(delay):
+			}
+		}
 	}
-	err = fmt.Errorf("failed to find newly created volume with name: %s in SG: %s", volumeName, storageGroupID)
-	csmlog.Error(err.Error())
-	return nil, err
+
+	csmlog.Error(lastErr.Error())
+	return nil, lastErr
+}
+
+// calculateRetryDelay calculates exponential backoff delay for retries
+func calculateRetryDelay(retryCount int) time.Duration {
+	delay := VolumeLookupInitialRetryDelay * time.Duration(1<<uint(retryCount))
+	if delay > VolumeLookupMaxRetryDelay {
+		delay = VolumeLookupMaxRetryDelay
+	}
+	return delay
 }
 
 // CreateVolumeInStorageGroupS creates a volume in the specified Storage Group with a given volumeName
@@ -2579,11 +2658,56 @@ func (c *Client) CreateVolume(ctx context.Context, systemID string, req types.Cr
 		return result, fmt.Errorf("create volumes failed: %s", errMsg)
 	}
 	if result.Summary.Succeeded == 0 {
-		csmlog.Errorf("CreateVolume failed: http_status_code=%d, no volumes succeeded (total=%d)", result.HTTPStatusCode, result.Summary.Total)
-		return result, fmt.Errorf("create volumes failed: none succeeded (total=%d)", result.Summary.Total)
+		errMsg := createVolumesNoneSucceededMessage(result)
+		csmlog.Errorf("CreateVolume failed: http_status_code=%d, %s", result.HTTPStatusCode, errMsg)
+		return result, errors.New(errMsg)
 	}
 	csmlog.Info(fmt.Sprintf("Successfully created %d volume(s)", result.Summary.Succeeded))
 	return result, nil
+}
+
+// createVolumesNoneSucceededMessage describes a CreateVolumes response in which no volume
+// succeeded and none failed or was rejected. Unisphere reports a compound request that
+// stopped part-way (for example a snapshot copy that failed after the volume was created) as
+// partially succeeded, so the counts, messages and failed steps are kept in the error text.
+func createVolumesNoneSucceededMessage(resp *types.CreateVolumesResponse) string {
+	msg := fmt.Sprintf("create volumes failed: none succeeded (total=%d, partially_succeeded=%d, not_run=%d)",
+		resp.Summary.Total, resp.Summary.PartiallySucceeded, resp.Summary.NotRun)
+	var details []string
+	for _, r := range resp.Results.Result {
+		var resultDetails []string
+		if r.Status != "" {
+			resultDetails = append(resultDetails, "status "+r.Status)
+		}
+		if r.Messages != nil {
+			for _, m := range r.Messages.Message {
+				if m.Code != "" {
+					resultDetails = append(resultDetails, m.Code+": "+m.Message)
+				} else {
+					resultDetails = append(resultDetails, m.Message)
+				}
+			}
+		}
+		for _, step := range r.Steps {
+			if step.Status != "success" {
+				stepStatus := step.Status
+				if stepStatus == "" {
+					stepStatus = "status unknown"
+				}
+				resultDetails = append(resultDetails, fmt.Sprintf("step %q %s", step.Description, stepStatus))
+			}
+		}
+		if len(resultDetails) > 0 && r.Volume != nil {
+			if name := cmp.Or(r.Volume.Identifier, r.Volume.ID); name != "" {
+				resultDetails[0] = fmt.Sprintf("volume %s: %s", name, resultDetails[0])
+			}
+		}
+		details = append(details, resultDetails...)
+	}
+	if len(details) == 0 {
+		return msg
+	}
+	return msg + ": " + strings.Join(details, "; ")
 }
 
 func createVolumesErrorMessage(resp *types.CreateVolumesResponse) string {

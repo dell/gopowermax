@@ -44,6 +44,13 @@ func TestModifyMigrationSession(t *testing.T) {
 			localSymID:     "mock-local-sym-id",
 			storageGroupID: "mock-storage-group-id",
 			server: httptest.NewServer(http.HandlerFunc(func(resp http.ResponseWriter, req *http.Request) {
+				// Handle version endpoint for authentication
+				if req.URL.Path == "/univmax/restapi/version" {
+					resp.Header().Set("Content-Type", "application/json")
+					resp.WriteHeader(http.StatusOK)
+					resp.Write([]byte(`{"version":"V10.0.0.0","api_version":"100"}`))
+					return
+				}
 				url := fmt.Sprintf("%s%s%s%s%s/%s", urlPrefix, XMigration, SymmetrixX, "mock-local-sym-id", XStorageGroup, "mock-storage-group-id")
 				switch req.RequestURI {
 				case url:

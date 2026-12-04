@@ -27,7 +27,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/dell/gopowermax/v2/mock"
 	types "github.com/dell/gopowermax/v2/types/v100"
@@ -77,6 +79,14 @@ func TestGetPortListByProtocol(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Handle version endpoint for authentication
+				if r.URL.Path == "/univmax/restapi/version" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					w.Write([]byte(`{"version":"V10.0.0.0","api_version":"100"}`))
+					return
+				}
+				// Handle the actual API request
 				assert.Equal(t, "/univmax/restapi/100/sloprovisioning/symmetrix/"+tc.symID+"/port", r.URL.Path, "Expected URL")
 				assert.Equal(t, tc.protocol, r.URL.Query().Get("enabled_protocol"), "Expected enabled_protocol")
 				w.WriteHeader(tc.expectedStatus)
@@ -1908,6 +1918,13 @@ func TestGetHostByInitiator(t *testing.T) {
 			symID: allowedArray,
 			wwpn:  "5000000000000001",
 			setupHandler: func(w http.ResponseWriter, r *http.Request) {
+				// Handle version endpoint for authentication
+				if r.URL.Path == "/univmax/restapi/version" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					w.Write([]byte(`{"version":"V10.0.0.0","api_version":"100"}`))
+					return
+				}
 				// Mock GetInitiatorList for the WWPN
 				if strings.Contains(r.URL.Path, "/initiator") && strings.Contains(r.URL.RawQuery, "initiator_hba=5000000000000001") {
 					w.WriteHeader(http.StatusOK)
@@ -2003,6 +2020,13 @@ func TestGetHostByInitiator(t *testing.T) {
 			symID: allowedArray,
 			wwpn:  "5000000000000003",
 			setupHandler: func(w http.ResponseWriter, r *http.Request) {
+				// Handle version endpoint for authentication
+				if r.URL.Path == "/univmax/restapi/version" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					w.Write([]byte(`{"version":"V10.0.0.0","api_version":"100"}`))
+					return
+				}
 				// Mock GetInitiatorList
 				if strings.Contains(r.URL.Path, "/initiator") && strings.Contains(r.URL.RawQuery, "initiator_hba=5000000000000003") {
 					w.WriteHeader(http.StatusOK)
@@ -2063,6 +2087,13 @@ func TestGetHostByInitiators(t *testing.T) {
 	makeHandler := func(initiatorToHost map[string]string, hostObj *types.Host) func(w http.ResponseWriter, r *http.Request) {
 		return func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
+			// Handle version endpoint for authentication
+			if path == "/univmax/restapi/version" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(`{"version":"V10.0.0.0","api_version":"100"}`))
+				return
+			}
 			// Mock GetInitiatorList for any WWPN
 			if strings.Contains(path, "/initiator") && strings.Contains(r.URL.RawQuery, "initiator_hba=") {
 				wwpn := r.URL.Query().Get("initiator_hba")
@@ -2363,4 +2394,160 @@ func TestHostConflictError(t *testing.T) {
 	var conflict *HostConflictError
 	assert.True(t, errors.As(fmt.Errorf("adoption failed: %w", err), &conflict))
 	assert.Equal(t, "000197900111", conflict.SymID)
+}
+
+// TestGetVolumeByIdentifierRetry exercises the retry loop added in CSME-318.
+func TestGetVolumeByIdentifierRetry(t *testing.T) {
+	// Save and restore all retry-tuning globals so sub-tests are isolated.
+	origRetryCount := MAXVolumeLookupRetryCount
+	origInitialDelay := VolumeLookupInitialRetryDelay
+	origMaxDelay := VolumeLookupMaxRetryDelay
+	origTotalTimeout := VolumeLookupTotalTimeout
+	t.Cleanup(func() {
+		MAXVolumeLookupRetryCount = origRetryCount
+		VolumeLookupInitialRetryDelay = origInitialDelay
+		VolumeLookupMaxRetryDelay = origMaxDelay
+		VolumeLookupTotalTimeout = origTotalTimeout
+	})
+	// Use zero delay so tests are fast; give enough total timeout to complete.
+	MAXVolumeLookupRetryCount = 3
+	VolumeLookupInitialRetryDelay = 0
+	VolumeLookupMaxRetryDelay = 5 * time.Second
+	VolumeLookupTotalTimeout = 10 * time.Second
+
+	const (
+		retryTestSymID   = "retryTestSymID"
+		retryTestSGID    = "retryTestSG"
+		retryTestVolName = "retry-test-vol"
+		retryTestVolID   = "00B01"
+		retryTestCylSize = 100
+	)
+
+	// buildIterator returns a VolumeIterator response with the given volume IDs inlined
+	// (count <= MaxPageSize so no iterator-page calls are needed).
+	buildIterator := func(ids ...string) *types.VolumeIterator {
+		iter := &types.VolumeIterator{
+			Count:       len(ids),
+			ID:          "Volume",
+			MaxPageSize: 10,
+		}
+		iter.ResultList.From = 1
+		iter.ResultList.To = len(ids)
+		for _, id := range ids {
+			iter.ResultList.VolumeList = append(iter.ResultList.VolumeList,
+				types.VolumeIDList{VolumeIDs: id})
+		}
+		return iter
+	}
+
+	// buildVolume returns a Volume that matches the given SG and CYL size.
+	buildVolume := func(id, sgID string, cylSize int) *types.Volume {
+		return &types.Volume{
+			VolumeID:           id,
+			VolumeIdentifier:   retryTestVolName,
+			CapacityCYL:        cylSize,
+			StorageGroupIDList: []string{sgID},
+		}
+	}
+
+	t.Run("retries until volume appears in storage group (propagation delay)", func(t *testing.T) {
+		var mu sync.Mutex
+		listCallCount := 0
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/volume") &&
+				r.URL.Query().Get("volume_identifier") != "":
+				// Volume-list endpoint: return empty on first call, found on second.
+				mu.Lock()
+				listCallCount++
+				call := listCallCount
+				mu.Unlock()
+				if call == 1 {
+					json.NewEncoder(w).Encode(buildIterator()) // empty – not propagated yet
+				} else {
+					json.NewEncoder(w).Encode(buildIterator(retryTestVolID))
+				}
+			case strings.Contains(r.URL.Path, "/volume/"+retryTestVolID):
+				json.NewEncoder(w).Encode(buildVolume(retryTestVolID, retryTestSGID, retryTestCylSize))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		pmaxClient, err := NewClientWithArgs(server.URL, "", true, true, "")
+		require.NoError(t, err)
+		c := pmaxClient.(*Client)
+
+		vol, err := c.GetVolumeByIdentifier(
+			context.Background(), retryTestSymID, retryTestSGID, retryTestVolName, retryTestCylSize, "CYL")
+		assert.NoError(t, err)
+		require.NotNil(t, vol)
+		assert.Equal(t, retryTestVolID, vol.VolumeID)
+		assert.Equal(t, 2, listCallCount, "expected exactly 2 list calls: one miss then one hit")
+	})
+
+	t.Run("API errors are retried up to MAXVolumeLookupRetryCount then fail", func(t *testing.T) {
+		var mu sync.Mutex
+		listCallCount := 0
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/volume") &&
+				r.URL.Query().Get("volume_identifier") != "" {
+				mu.Lock()
+				listCallCount++
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintln(w, `{"message":"induced error","httpStatusCode":500,"errorCode":500}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer server.Close()
+
+		pmaxClient, err := NewClientWithArgs(server.URL, "", true, true, "")
+		require.NoError(t, err)
+		c := pmaxClient.(*Client)
+
+		_, err = c.GetVolumeByIdentifier(
+			context.Background(), retryTestSymID, retryTestSGID, retryTestVolName, retryTestCylSize, "CYL")
+		assert.Error(t, err)
+		assert.ErrorContains(t, err, "couldn't get Volume ID List")
+		// All MAXVolumeLookupRetryCount attempts are made before giving up.
+		assert.Equal(t, MAXVolumeLookupRetryCount, listCallCount,
+			"expected exactly MAXVolumeLookupRetryCount list calls before failing")
+	})
+
+	t.Run("GetVolumeByID failures surface in error message instead of generic 'volume not found'", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/volume") &&
+				r.URL.Query().Get("volume_identifier") != "":
+				// Volume-list succeeds and returns the ID every time.
+				json.NewEncoder(w).Encode(buildIterator(retryTestVolID))
+			case strings.Contains(r.URL.Path, "/volume/"+retryTestVolID):
+				// GetVolumeByID always fails.
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprintln(w, `{"message":"induced fetch error","httpStatusCode":500,"errorCode":500}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+
+		pmaxClient, err := NewClientWithArgs(server.URL, "", true, true, "")
+		require.NoError(t, err)
+		c := pmaxClient.(*Client)
+
+		_, err = c.GetVolumeByIdentifier(
+			context.Background(), retryTestSymID, retryTestSGID, retryTestVolName, retryTestCylSize, "CYL")
+		assert.Error(t, err)
+		// Must report the GetVolumeByID failure, not the misleading "failed to find newly created volume".
+		assert.ErrorContains(t, err, "GetVolumeByID failed for candidates",
+			"error message should identify GetVolumeByID as the failing call, not propagation delay")
+	})
 }

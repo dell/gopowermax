@@ -149,6 +149,7 @@ func (s *SafeHeader) GetHeader() http.Header {
 type client struct {
 	http              *http.Client
 	host              string
+	tokenMu           sync.RWMutex
 	token             string
 	showHTTP          bool
 	debug             bool
@@ -430,8 +431,8 @@ func (c *client) DoAndGetResponseBody(
 	}
 
 	// set the auth token
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if token := c.GetToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	// add custom HTTP headers
@@ -462,10 +463,14 @@ func (c *client) DoAndGetResponseBody(
 }
 
 func (c *client) SetToken(token string) {
+	c.tokenMu.Lock()
+	defer c.tokenMu.Unlock()
 	c.token = token
 }
 
 func (c *client) GetToken() string {
+	c.tokenMu.RLock()
+	defer c.tokenMu.RUnlock()
 	return c.token
 }
 
